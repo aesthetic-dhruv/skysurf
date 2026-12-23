@@ -63,7 +63,7 @@ class Brain(private val config: Config) {
         throw last ?: BrainError("Gemini key check failed.")
     }
 
-    fun ask(system: String, messages: JSONArray, maxTokens: Int = 4096, onLine: (String) -> Unit): Reply {
+    fun ask(system: String, messages: JSONArray, onFirstText: () -> Unit, onLine: (String) -> Unit): Reply {
         val key = config.apiKey.trim()
         if (key.isBlank()) throw BrainError("Add your Gemini API key in Skysurf setup.")
         val models = candidates(key)
@@ -72,7 +72,7 @@ class Brain(private val config: Config) {
             if (cancelled) throw BrainError("cancelled")
             var emitted = 0
             try {
-                val reply = streamAsk(model, key, system, messages, maxTokens) { line -> emitted++; onLine(line) }
+                val reply = streamAsk(model, key, system, messages, onFirstText) { line -> emitted++; onLine(line) }
                 if (reply.text.isBlank() && emitted == 0 && model != models.last()) continue
                 config.model = model
                 return reply
@@ -145,11 +145,11 @@ class Brain(private val config: Config) {
         return s
     }
 
-    private fun streamAsk(model: String, key: String, system: String, messages: JSONArray, maxTokens: Int, onLine: (String) -> Unit): Reply {
+    private fun streamAsk(model: String, key: String, system: String, messages: JSONArray, onFirstText: () -> Unit, onLine: (String) -> Unit): Reply {
         val body = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
             .put("contents", convert(messages))
-            .put("generationConfig", JSONObject().put("maxOutputTokens", maxTokens).put("temperature", 0.2))
+            .put("generationConfig", JSONObject().put("maxOutputTokens", 4096).put("temperature", 0.2))
         val conn = open("https://generativelanguage.googleapis.com/v1beta/models/" + enc(model) + ":streamGenerateContent?alt=sse", key)
         live = conn
         try {
@@ -158,7 +158,7 @@ class Brain(private val config: Config) {
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             if (code !in 200..299) throw BrainError(errorText(code, readAll(conn)))
-            val lines = LineBuffer()
+            val lines = LineBuffer(onLine)
             val full = StringBuilder()
             var stop = "end_turn"; var input = 0L; var output = 0L; var cached = 0L
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
@@ -184,12 +184,12 @@ class Brain(private val config: Config) {
                         if (part.optBoolean("thought", false)) continue
                         val text = part.optString("text")
                         if (text.isEmpty()) continue
-                        full.append(text)
-                        for (line in lines.feed(text)) onLine(line)
+                        if (full.isEmpty()) onFirstText(); full.append(text)
+                        lines.add(text)
                     }
                 }
             }
-            lines.flush()?.let { onLine(it) }
+            lines.end()
             return Reply(full.toString(), stop, cached, input, output, 0)
         } finally {
             if (live === conn) live = null
